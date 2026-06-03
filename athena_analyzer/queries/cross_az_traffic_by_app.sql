@@ -24,6 +24,7 @@ and from_unixtime("{vpc_flow_logs_table_name}".start)>(CURRENT_TIMESTAMP - ({inv
 egress_flows_of_pods_with_status AS (
 SELECT
 "{pods_table_name}".name as srcpodname,
+"{pods_table_name}".namespace as srcpodnamespace,
 "{pods_table_name}".app as srcpodapp,
 pkt_srcaddr as srcaddr,
 pkt_dstaddr as dstaddr,

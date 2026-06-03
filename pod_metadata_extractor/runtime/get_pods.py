@@ -137,6 +137,8 @@ def get_pods_info(nodes_azs: dict[str, str]) -> dict[str, str]:
     pods = v1.list_pod_for_all_namespaces(label_selector=APP_LABEL, watch=False)
 
     for pod in pods.items:
+        if pod.spec.host_network:
+            continue
         conditions = pod.status.conditions
         
         if not conditions:
