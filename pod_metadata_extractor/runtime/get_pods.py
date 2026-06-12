@@ -30,6 +30,7 @@ HTTP_OK = 200
 HTTP_INTERNAL_SERVER_ERROR = 500
 
 DEFAULT_APP_LABEL = "app"
+DEFAULT_COMPONENT_LABEL = "component"
 
 K8S_CLIENT_ROLE_ARN = os.getenv("K8S_CLIENT_ROLE_ARN")
 OUTPUT_BUCKET_NAME = os.getenv("OUTPUT_BUCKET_NAME")
@@ -37,6 +38,7 @@ CURRENT_ACCOUNT_ID = os.getenv("CURRENT_ACCOUNT_ID")
 CLUSTER_NAME = os.getenv("CLUSTER_NAME")
 
 APP_LABEL = os.getenv("APP_LABEL", DEFAULT_APP_LABEL)
+COMPONENT_LABEL = os.getenv("COMPONENT_LABEL", DEFAULT_COMPONENT_LABEL)
 AZ_LABEL = "topology.kubernetes.io/zone"
 
 TIME_DATE_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
@@ -128,39 +130,123 @@ def get_nodes_availability_zones() -> dict[str, str]:
     return nodes_azs
 
 
-def get_pods_info(nodes_azs: dict[str, str]) -> dict[str, str]:
-    """
-    Requests pods metadata from EKS
-    """
-    pods_info = []
+def build_exclusions(exclude_labels: list[str]) -> str:
+    """Create exclusions string for label selector."""
+    return "".join(f",!{label}" for label in exclude_labels)
 
-    pods = v1.list_pod_for_all_namespaces(label_selector=APP_LABEL, watch=False)
+
+def fetch_pods_for_label(
+    app_label: str, component_label: str, exclusions: str, nodes_azs: dict[str, str]
+) -> list[dict[str, str]]:
+    """Fetch pod metadata for a given app and component label."""
+    pods = v1.list_pod_for_all_namespaces(
+        label_selector=f"{app_label}{exclusions}", watch=False
+    )
+    pods_info = []
 
     for pod in pods.items:
         if pod.spec.host_network:
             continue
         conditions = pod.status.conditions
-        
         if not conditions:
             continue
-        
-        ready_condition = next(filter(lambda cond: getattr(cond, "type", None) == "Ready", conditions), None)
-        
+
+        ready_condition = next(
+            (cond for cond in conditions if getattr(cond, "type", None) == "Ready"),
+            None,
+        )
         if not ready_condition:
             continue
-        
+
         pod_creation_time = ready_condition.last_transition_time.strftime(
             TIME_DATE_FORMAT
-        )                
-        info = {
+        )
+        pod_info = {
             "name": pod.metadata.name,
+            "namespace": pod.metadata.namespace,
             "ip": pod.status.pod_ip,
-            "app": pod.metadata.labels.get(APP_LABEL, "<none>"),
+            "app": pod.metadata.labels.get(app_label, "<none>"),
+            "component": pod.metadata.labels.get(component_label, "<none>"),
             "creation_time": pod_creation_time,
             "node": pod.spec.node_name,
             "az": nodes_azs.get(pod.spec.node_name, "<none>"),
         }
-        pods_info.append(info)                
+        if pod.status.pod_ip:
+            pods_info.append(pod_info)
+
+    return pods_info
+
+
+def fetch_host_network_node_rows(
+    nodes_azs: dict[str, str],
+) -> list[dict[str, str]]:
+    # Host-network pods share the node's primary IP, so flow logs cannot
+    # distinguish which pod sent the bytes. Emit one synthetic row per node
+    # instead of letting the join pick an arbitrary pod (e.g. efs-csi-node).
+    pods = v1.list_pod_for_all_namespaces(watch=False)
+
+    rows: list[dict[str, str]] = []
+    seen_nodes: set[str] = set()
+
+    for pod in pods.items:
+        if not pod.spec.host_network:
+            continue
+        if not pod.status.pod_ip:
+            continue
+        node = pod.spec.node_name
+        if node in seen_nodes:
+            continue
+        seen_nodes.add(node)
+
+        conditions = pod.status.conditions or []
+        ready_condition = next(
+            (c for c in conditions if getattr(c, "type", None) == "Ready"),
+            None,
+        )
+        creation_time = (
+            ready_condition.last_transition_time.strftime(TIME_DATE_FORMAT)
+            if ready_condition
+            else ""
+        )
+
+        rows.append(
+            {
+                "name": node,
+                "namespace": "host-network",
+                "ip": pod.status.pod_ip,
+                "app": "host-network",
+                "component": node,
+                "creation_time": creation_time,
+                "node": node,
+                "az": nodes_azs.get(node, "<none>"),
+            }
+        )
+
+    return rows
+
+
+def get_pods_info(nodes_azs: dict[str, str]) -> dict[str, str]:
+    """
+    Requests pods metadata from EKS.
+    """
+    pods_info = fetch_host_network_node_rows(nodes_azs)
+    label_pairs = [
+        ("app", "component"),
+        ("app.kubernetes.io/name", "app.kubernetes.io/part-of"),
+        (
+            "postgres-operator.crunchydata.com/data",
+            "postgres-operator.crunchydata.com/cluster",
+        ),
+    ]
+    # Always exclude jobs as the pod IPs are more likely to be reused
+    exclude_labels = ["job-name"]
+
+    for app_label, component_label in label_pairs:
+        exclusions = build_exclusions(exclude_labels)
+        pods_info.extend(
+            fetch_pods_for_label(app_label, component_label, exclusions, nodes_azs)
+        )
+        exclude_labels.append(app_label)  # Add app_label to exclusions after fetching.
 
     return pods_info
 
